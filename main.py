@@ -25,7 +25,7 @@ from .api.ithome_rss import ITHomeRSS
 from .api.zaobao_api import ZaobaoAPI
 
 
-@register("astrbot_plugin_zhenxunribao_mod", "Astraea35", "小真寻记者为你献上今日报道！（魔改版）", "1.4.7", "https://github.com/Astraea35/astrbot_plugin_zhenxunribao_mod")
+@register("astrbot_plugin_zhenxunribao_mod", "Astraea35", "小真寻记者为你献上今日报道！（魔改版）", "1.4.8", "https://github.com/Astraea35/astrbot_plugin_zhenxunribao_mod")
 class ZhenxunReportPlugin(Star):
     _SCHEDULER_STATE_ATTR = '_astrbot_zhenxunribao_mod_scheduler_state'
 
@@ -676,13 +676,18 @@ html, body {
             for group_id in qq_targets:
                 try:
                     clean_group_id = self._extract_group_id(group_id)
+                    umo = (
+                        str(group_id) if ":" in str(group_id)
+                        else self.group_umo_mapping.get(clean_group_id)
+                    )
                     logger.debug(f"正在向群组 {clean_group_id} 发送日报...")
-                    result = await self._send_group_msg_via_api(clean_group_id, image_b64)
+                    result = await self._send_group_msg_via_api(
+                        clean_group_id, image_b64, umo=umo
+                    )
                     if result:
                         logger.info(f"成功推送日报到群组: {clean_group_id}")
                         success_count += 1
                     else:
-                        umo = self.group_umo_mapping.get(clean_group_id)
                         if umo:
                             logger.debug(f"尝试使用映射发送: {umo}")
                             message_chain = MessageChain().file_image(image_path)
@@ -747,7 +752,7 @@ html, body {
                 return last_part
         return group_id_str
 
-    async def _generate_greeting_text(self) -> str:
+    async def _generate_greeting_text(self, umo: str | None = None) -> str:
         try:
             from datetime import datetime
             now = datetime.now()
@@ -779,17 +784,10 @@ html, body {
                 f"要求：1. 结合时间或节日 2. 亲切自然 3. 带上真寻的口吻 4. 只返回问候语文本，不要其他内容"
             )
             try:
-                umo_for_provider = None
-                if self.group_umo_mapping:
-                    umo_for_provider = next(iter(self.group_umo_mapping.values()))
-                provider_id = await self.context.get_current_chat_provider_id(umo=umo_for_provider) if umo_for_provider else None
-                if not provider_id:
-                    providers = self.context.provider_manager.get_all_providers()
-                    if providers:
-                        provider_id = list(providers.keys())[0]
-                if provider_id:
+                provider = await self.context.get_using_provider_async(umo=umo)
+                if provider:
                     llm_resp = await self.context.llm_generate(
-                        chat_provider_id=provider_id,
+                        chat_provider_id=provider.meta().id,
                         prompt=prompt,
                     )
                     if llm_resp and hasattr(llm_resp, 'completion_text'):
@@ -832,9 +830,10 @@ html, body {
         import random
         return f"📰 {random.choice(period_greetings)}\n"
 
-    async def _send_group_msg_via_api(self, group_id: str, image_b64: str) -> bool:
+    async def _send_group_msg_via_api(
+        self, group_id: str, image_b64: str, umo: str | None = None
+    ) -> bool:
         try:
-            greeting_text = await self._generate_greeting_text()
             if not hasattr(self.context, 'platform_manager'):
                 logger.warning("context 没有 platform_manager 属性")
                 return False
@@ -845,6 +844,8 @@ html, body {
             logger.debug(f"发现 {len(platforms)} 个平台实例")
             for platform in platforms:
                 try:
+                    if umo and platform.meta().id != umo.split(":", 1)[0]:
+                        continue
                     bot_client = None
                     if hasattr(platform, 'get_client'):
                         bot_client = platform.get_client()
@@ -861,6 +862,8 @@ html, body {
                         call_action = bot_client.api.call_action
                     if not call_action:
                         continue
+                    target_umo = umo or f"{platform.meta().id}:GroupMessage:{group_id}"
+                    greeting_text = await self._generate_greeting_text(umo=target_umo)
                     await call_action(
                         "send_group_msg",
                         group_id=int(group_id),

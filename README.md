@@ -82,6 +82,10 @@ playwright install chromium
 
 ## 📋 依赖
 
+AstrBot 4.30.x 本体要求 Python 3.12 或更高版本。
+AI 问候语通过 AstrBot 的公开异步接口读取推送目标当前使用的模型，支持按会话配置不同模型。
+只填写群号时，插件根据实际发送平台补全会话标识；未配置模型或生成失败时使用预设问候语。
+
 - `aiohttp>=3.8.0` - 异步HTTP请求库
 - `jinja2>=3.0.0` - HTML模板渲染引擎
 - `playwright>=1.40.0` - 浏览器自动化，用于HTML转图片
@@ -122,7 +126,7 @@ playwright install chromium
 
 ## 📝 更新日志
 
-- 最新版本：`1.3.0`
+- 最新版本：`1.4.8`
 - 详细变更见 `CHANGELOG.md`
 
 ## 📄 许可证
