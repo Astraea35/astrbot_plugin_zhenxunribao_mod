@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>日报预览与推送</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main>
+    <header class="page-header">
+      <div>
+        <p class="eyebrow">真寻日报</p>
+        <h1>日报预览与推送</h1>
+        <p id="summary" class="summary" role="status" aria-live="polite">正在读取调度状态…</p>
+      </div>
+      <button id="refresh" class="secondary" type="button">刷新状态</button>
+    </header>
+
+    <p id="error" class="notice error" role="alert" hidden></p>
+
+    <section class="preview panel" aria-labelledby="preview-title">
+      <div class="section-heading">
+        <div>
+          <h2 id="preview-title">成品预览</h2>
+          <p>预览只读取公开数据源并生成成品，不会触发调度、推送或清理发送文件。</p>
+        </div>
+        <div class="preview-actions">
+          <button id="generate" type="button">生成预览</button>
+          <button id="regenerate" class="secondary" type="button">重新生成</button>
+        </div>
+      </div>
+
+      <div class="preview-tabs" role="tablist" aria-label="预览版本">
+        <button id="tab-qq" type="button" role="tab" aria-selected="true">QQ 海报</button>
+        <button id="tab-tg" type="button" role="tab" aria-selected="false">Telegram 文字</button>
+      </div>
+
+      <div id="preview-meta" class="preview-meta">
+        <p id="preview-status" role="status">尚未生成预览。两种版本会使用同一批采集结果。</p>
+        <p id="preview-time" class="muted"></p>
+        <p id="preview-quality" class="muted"></p>
+      </div>
+
+      <section id="missing-panel" class="notice warning" aria-labelledby="missing-title" hidden>
+        <h3 id="missing-title">数据源缺项</h3>
+        <ul id="missing-list"></ul>
+      </section>
+
+      <div id="qq-panel" class="preview-stage" role="tabpanel" aria-labelledby="tab-qq">
+        <p id="qq-empty" class="empty-state">生成预览后在这里查看 QQ 海报。</p>
+        <img id="poster" alt="QQ 日报海报预览" hidden>
+      </div>
+
+      <div id="tg-panel" class="preview-stage" role="tabpanel" aria-labelledby="tab-tg" hidden>
+        <div class="text-toolbar">
+          <p>Telegram 实际发送的 Markdown 文字。</p>
+          <button id="copy-text" class="secondary" type="button" disabled>复制文字</button>
+        </div>
+        <pre id="telegram-text">生成预览后在这里查看 Telegram 文字。</pre>
+      </div>
+    </section>
+
+    <section class="schedule panel" aria-labelledby="schedule-title">
+      <div class="section-heading">
+        <div>
+          <h2 id="schedule-title">定时推送</h2>
+          <p>设置来自插件齿轮；本页只读。下次触发由当前运行中的调度协程维护。</p>
+        </div>
+      </div>
+      <div id="schedule-stats" class="stats"></div>
+      <ul id="warnings" class="warnings"></ul>
+      <div class="subsection">
+        <h3>推送目标与最近结果</h3>
+        <p id="targets-empty" class="empty-state" hidden>没有配置推送目标。</p>
+        <ul id="targets" class="targets"></ul>
+      </div>
+    </section>
+
+    <section class="history panel" aria-labelledby="history-title">
+      <div class="section-heading">
+        <div>
+          <h2 id="history-title">受限投递历史</h2>
+          <p>只保留最近记录，目标号已脱敏，不保存消息正文、代理或凭据。</p>
+        </div>
+        <span class="badge">最多 30 条</span>
+      </div>
+      <p id="history-empty" class="empty-state" hidden>暂无投递记录。</p>
+      <div id="history-wrap" class="history-wrap" hidden>
+        <table>
+          <thead>
+            <tr>
+              <th>计划日期</th>
+              <th>目标</th>
+              <th>结果</th>
+              <th>时间</th>
+              <th>说明</th>
+            </tr>
+          </thead>
+          <tbody id="history"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="/api/plugin/page/bridge-sdk.js"></script>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

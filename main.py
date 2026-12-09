@@ -3,6 +3,8 @@ import base64
 import os
 import re
 import tempfile
+import time as time_module
+import uuid
 from datetime import datetime, timedelta, time
 from threading import Lock
 from urllib.request import pathname2url
@@ -23,9 +25,10 @@ from .api.hitokoto_api import HitokotoAPI
 from .api.holiday_api import HolidayAPI
 from .api.ithome_rss import ITHomeRSS
 from .api.zaobao_api import ZaobaoAPI
+from .report_page import DeliveryStore
 
 
-@register("astrbot_plugin_zhenxunribao_mod", "Astraea35", "小真寻记者为你献上今日报道！（魔改版）", "1.4.8", "https://github.com/Astraea35/astrbot_plugin_zhenxunribao_mod")
+@register("astrbot_plugin_zhenxunribao_mod", "Astraea35", "小真寻记者为你献上今日报道！（魔改版）", "1.4.9", "https://github.com/Astraea35/astrbot_plugin_zhenxunribao_mod")
 class ZhenxunReportPlugin(Star):
     _SCHEDULER_STATE_ATTR = '_astrbot_zhenxunribao_mod_scheduler_state'
 
@@ -52,8 +55,25 @@ class ZhenxunReportPlugin(Star):
         self._scheduler_init_task = None
         self._scheduler_claimed = False
         self._scheduler_state = self._get_scheduler_state()
+        self._next_push_at = None
+        self._scheduler_timezone = self._local_timezone_key()
+        self._scheduler_active_time = None
+        self._scheduler_active_targets = None
+        self._preview_lock = asyncio.Lock()
+        self._preview_cache = None
+        self._preview_cache_seconds = 120
+        self._preview_last_error = None
+        self.delivery_store = None
+        try:
+            data_dir = StarTools.get_data_dir("astrbot_plugin_zhenxunribao_mod")
+            self.delivery_store = DeliveryStore(
+                os.path.join(data_dir, "delivery_state.sqlite3")
+            )
+        except Exception as error:
+            logger.warning("初始化日报投递账本失败: %s", type(error).__name__)
         self.group_umo_mapping = {}
         self._load_group_mapping()
+        self._register_daily_report_page_api()
 
         if config.get("enable_scheduled_push", False):
             if self._claim_scheduler():
@@ -78,6 +98,244 @@ class ZhenxunReportPlugin(Star):
             }
             setattr(self.context, self._SCHEDULER_STATE_ATTR, state)
         return state
+
+    @staticmethod
+    def _local_now() -> datetime:
+        return datetime.now().astimezone()
+
+    @classmethod
+    def _local_timezone_key(cls, moment: datetime | None = None) -> str:
+        current = moment.astimezone() if moment else cls._local_now()
+        offset = current.utcoffset() or timedelta(0)
+        total_minutes = int(offset.total_seconds() // 60)
+        sign = "+" if total_minutes >= 0 else "-"
+        absolute = abs(total_minutes)
+        clock = f"UTC{sign}{absolute // 60:02d}:{absolute % 60:02d}"
+        name = str(current.tzname() or "").strip()
+        return f"{clock} · {name}" if name and name != clock else clock
+
+    @staticmethod
+    def _parse_schedule_time(value) -> tuple[time, bool]:
+        try:
+            hour, minute = map(int, str(value).split(":"))
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                raise ValueError
+            return time(hour, minute), True
+        except (TypeError, ValueError, AttributeError):
+            return time(8, 0), False
+
+    @classmethod
+    def _calculate_next_push_at(
+        cls,
+        now: datetime,
+        configured_time,
+    ) -> tuple[datetime, bool]:
+        push_time, valid = cls._parse_schedule_time(configured_time)
+        next_push = datetime.combine(now.date(), push_time, tzinfo=now.tzinfo)
+        if next_push <= now:
+            next_push += timedelta(days=1)
+        return next_push, valid
+
+    @staticmethod
+    def _masked_target_label(target: str, platform: str) -> str:
+        platform_label = "Telegram" if platform == "telegram" else "QQ"
+        numeric_chunks = re.findall(r"\d+", str(target))
+        if not numeric_chunks:
+            return f"{platform_label} · 已配置目标"
+        suffix = numeric_chunks[-1][-4:]
+        return f"{platform_label} · 目标 …{suffix}"
+
+    def _target_platform(self, target: str) -> str:
+        text = str(target)
+        platform_id = text.split(":", 1)[0] if ":" in text else None
+        if platform_id:
+            try:
+                instance = self.context.get_platform_inst(platform_id)
+                platform_name = instance.meta().name if instance else ""
+                if platform_name == "telegram":
+                    return "telegram"
+            except Exception:
+                pass
+        return "qq"
+
+    @staticmethod
+    def _normalize_dpr(value) -> int:
+        try:
+            dpr = int(value)
+        except (TypeError, ValueError):
+            dpr = 4
+        return max(1, min(dpr, 6))
+
+    def _register_daily_report_page_api(self) -> None:
+        register = getattr(getattr(self, "context", None), "register_web_api", None)
+        if register is None:
+            return
+        try:
+            from astrbot.api import web  # noqa: F401
+        except ImportError:
+            return
+        register(
+            "/astrbot_plugin_zhenxunribao_mod/daily-report/status",
+            self._web_daily_report_status,
+            ["GET"],
+            "日报调度与受限投递历史",
+        )
+        register(
+            "/astrbot_plugin_zhenxunribao_mod/daily-report/preview",
+            self._web_daily_report_preview,
+            ["POST"],
+            "生成 QQ 海报与 Telegram 文字预览",
+        )
+
+    @staticmethod
+    def _web_has_dashboard_user() -> bool:
+        from astrbot.api import web as plugin_web
+
+        return bool(str(getattr(plugin_web.request, "username", "") or "").strip())
+
+    async def _web_daily_report_status(self):
+        from astrbot.api import web as plugin_web
+
+        if not self._web_has_dashboard_user():
+            return plugin_web.error_response(
+                "请先登录 AstrBot Dashboard 再从扩展页面打开",
+                status_code=401,
+            )
+        now = self._local_now()
+        timezone_label = self._local_timezone_key(now)
+        enabled = bool(self.config.get("enable_scheduled_push", False))
+        configured_time = str(self.config.get("scheduled_push_time", "08:00"))
+        _, valid_time = self._parse_schedule_time(configured_time)
+        configured_targets = list(self.config.get("scheduled_push_groups", []) or [])
+        active_targets = getattr(self, "_scheduler_active_targets", None)
+        effective_targets = active_targets if active_targets is not None else configured_targets
+        targets = []
+        for index, target in enumerate(effective_targets):
+            platform = self._target_platform(target)
+            label = self._masked_target_label(target, platform)
+            latest = None
+            if self.delivery_store is not None:
+                latest = self.delivery_store.latest_for_target(timezone_label, str(target))
+            targets.append(
+                {
+                    "index": index + 1,
+                    "platform": platform,
+                    "label": label,
+                    "last_result": latest,
+                }
+            )
+        scheduler_state = "disabled"
+        if enabled:
+            if self._scheduler_state.get("push_in_progress"):
+                scheduler_state = "sending"
+            elif self.push_task is not None and not self.push_task.done():
+                scheduler_state = "waiting"
+            elif self._scheduler_init_task is not None and not self._scheduler_init_task.done():
+                scheduler_state = "initializing"
+            elif self._scheduler_claimed:
+                scheduler_state = "claimed"
+            else:
+                scheduler_state = "not_claimed"
+        history = (
+            self.delivery_store.recent_history(30)
+            if self.delivery_store is not None
+            else []
+        )
+        preview_meta = None
+        if self._preview_cache is not None:
+            preview_meta = {
+                "generated_at": self._preview_cache["payload"]["generated_at"],
+                "expires_at": self._preview_cache["expires_at_iso"],
+                "missing_sources": self._preview_cache["payload"]["missing_sources"],
+            }
+        return plugin_web.json_response(
+            {
+                "schedule": {
+                    "enabled": enabled,
+                    "configured_time": configured_time,
+                    "active_time": getattr(self, "_scheduler_active_time", None),
+                    "valid_time": valid_time,
+                    "timezone": timezone_label,
+                    "next_run_at": (
+                        self._next_push_at.isoformat(timespec="seconds")
+                        if self._next_push_at
+                        else None
+                    ),
+                    "next_run_source": "运行中的定时推送协程",
+                    "scheduler_state": scheduler_state,
+                    "target_count": len(targets),
+                    "configured_target_count": len(configured_targets),
+                },
+                "settings": {
+                    "render_dpr": self._normalize_dpr(self.config.get("render_dpr", 4)),
+                    "max_anime_count": self.config.get("max_anime_count", 4),
+                    "max_news_count": self.config.get("max_news_count", 5),
+                    "max_hotword_count": self.config.get("max_hotword_count", 4),
+                    "max_holiday_count": self.config.get("max_holiday_count", 5),
+                    "source": "插件配置保存值；调度目标与时间需重载插件后更新",
+                },
+                "targets": targets,
+                "history": history,
+                "preview": preview_meta,
+                "ledger_available": self.delivery_store is not None,
+                "warnings": self._daily_report_warnings(
+                    enabled,
+                    valid_time,
+                    targets,
+                    configured_targets,
+                ),
+            }
+        )
+
+    def _daily_report_warnings(
+        self,
+        enabled: bool,
+        valid_time: bool,
+        targets: list,
+        configured_targets: list,
+    ) -> list[str]:
+        warnings = []
+        if self.delivery_store is None:
+            warnings.append("投递账本未初始化，跨进程排重和受限历史当前不可用。")
+        if enabled and not targets:
+            warnings.append("定时推送已开启，但没有配置目标；调度循环会等待目标出现。")
+        if enabled and not valid_time:
+            warnings.append("推送时间格式无效，实际调度会按 08:00 回退。")
+        active_time = getattr(self, "_scheduler_active_time", None)
+        configured_time = str(self.config.get("scheduled_push_time", "08:00"))
+        if active_time is not None and active_time != configured_time:
+            warnings.append(
+                f"配置保存时间为 {configured_time}，当前调度协程仍使用 {active_time}；重载插件后切换。"
+            )
+        if (
+            getattr(self, "_scheduler_active_targets", None) is not None
+            and len(configured_targets) != len(targets)
+        ):
+            warnings.append(
+                f"配置保存了 {len(configured_targets)} 个目标，当前调度协程使用 {len(targets)} 个；重载插件后切换。"
+            )
+        return warnings
+
+    async def _web_daily_report_preview(self):
+        from astrbot.api import web as plugin_web
+
+        if not self._web_has_dashboard_user():
+            return plugin_web.error_response(
+                "请先登录 AstrBot Dashboard 再从扩展页面打开",
+                status_code=401,
+            )
+        body = await plugin_web.request.json(default={})
+        force = isinstance(body, dict) and body.get("force") is True
+        try:
+            return plugin_web.json_response(
+                await self._generate_daily_preview(force=force)
+            )
+        except Exception as error:
+            logger.error("生成日报预览失败: %s", type(error).__name__, exc_info=True)
+            return plugin_web.error_response(
+                "日报预览生成失败，请稍后重试或检查上游来源。",
+                status_code=502,
+            )
 
     def _claim_scheduler(self) -> bool:
         with self._scheduler_state['lock']:
@@ -242,6 +500,94 @@ class ZhenxunReportPlugin(Star):
             f"💡 请将此值添加到插件配置的「定时推送目标群组列表」中"
         )
 
+    def _preview_cache_fingerprint(self) -> tuple:
+        now = self._local_now()
+        return (
+            now.date().isoformat(),
+            self._local_timezone_key(now),
+            self._normalize_dpr(self.config.get("render_dpr", 4)),
+            self.config.get("max_anime_count", 4),
+            self.config.get("max_news_count", 5),
+            self.config.get("max_hotword_count", 4),
+            self.config.get("max_holiday_count", 5),
+        )
+
+    async def _generate_daily_preview(self, *, force: bool = False) -> dict:
+        lock = getattr(self, "_preview_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._preview_lock = lock
+        async with lock:
+            fingerprint = self._preview_cache_fingerprint()
+            cache = getattr(self, "_preview_cache", None)
+            now_monotonic = time_module.monotonic()
+            if (
+                not force
+                and cache
+                and cache.get("fingerprint") == fingerprint
+                and cache.get("expires_monotonic", 0) > now_monotonic
+            ):
+                return {**cache["payload"], "cached": True}
+
+            max_anime_count = self.config.get("max_anime_count", 4)
+            max_news_count = self.config.get("max_news_count", 5)
+            max_hotword_count = self.config.get("max_hotword_count", 4)
+            max_holiday_count = self.config.get("max_holiday_count", 5)
+            batch = await self._fetch_daily_batch(
+                max_anime_count=max_anime_count,
+                max_news_count=max_news_count,
+                max_hotword_count=max_hotword_count,
+                max_holiday_count=max_holiday_count,
+            )
+            text = self._format_daily_text(batch["data"])
+            image_path = None
+            try:
+                image_path = await self._render_daily_image_from_data(
+                    batch["data"],
+                    get_current_date_info(),
+                )
+                with open(image_path, "rb") as image_file:
+                    image_bytes = image_file.read()
+                if len(image_bytes) > 15 * 1024 * 1024:
+                    raise ValueError("Preview image exceeds 15 MiB")
+            finally:
+                if image_path and os.path.exists(image_path):
+                    try:
+                        os.remove(image_path)
+                    except OSError as error:
+                        logger.warning(
+                            "清理日报预览临时图片失败: %s",
+                            type(error).__name__,
+                        )
+
+            generated_at = self._local_now()
+            expires_at = generated_at + timedelta(seconds=self._preview_cache_seconds)
+            payload = {
+                "generated_at": generated_at.isoformat(timespec="seconds"),
+                "timezone": self._local_timezone_key(generated_at),
+                "batch_id": batch["batch_id"],
+                "quality": self._normalize_dpr(self.config.get("render_dpr", 4)),
+                "sources": batch["sources"],
+                "missing_sources": batch["missing_sources"],
+                "telegram_text": text,
+                "poster_data_url": "",
+                "cached": False,
+            }
+            payload["poster_data_url"] = (
+                "data:"
+                + "image/png"
+                + ";base64,"
+                + base64.b64encode(image_bytes).decode("ascii")
+            )
+            self._preview_cache = {
+                "fingerprint": fingerprint,
+                "expires_monotonic": now_monotonic + self._preview_cache_seconds,
+                "expires_at_iso": expires_at.isoformat(timespec="seconds"),
+                "payload": payload,
+            }
+            self._preview_last_error = None
+            return payload
+
     async def _generate_daily_text(self) -> str:
         """Use the same sources as the QQ poster without rendering an image."""
         return self._format_daily_text(await self._fetch_daily_text_data())
@@ -365,7 +711,13 @@ class ZhenxunReportPlugin(Star):
                 max_holiday_count=max_holiday_count,
             )
         )
+        return await self._render_daily_image_from_data(
+            (anime_list, bili_hotwords, hitokoto_data, moyu_list, world_news, it_news),
+            date_info,
+        )
 
+    async def _render_daily_image_from_data(self, data, date_info: dict) -> str:
+        anime_list, bili_hotwords, hitokoto_data, moyu_list, world_news, it_news = data
         template_data = {
             "date_info": date_info,
             "anime_list": anime_list or [],
@@ -409,13 +761,13 @@ html, body {
         logger.info("日报生成成功")
         return image_path
 
-    async def _fetch_all_data(
+    async def _fetch_daily_batch(
         self,
         max_anime_count: int,
         max_news_count: int,
         max_hotword_count: int,
         max_holiday_count: int,
-    ):
+    ) -> dict:
         results = await asyncio.gather(
             self.bgm_api.get_today_anime_async(max_count=max_anime_count),
             self.bilibili_api.get_hotwords_async(max_count=max_hotword_count),
@@ -425,6 +777,50 @@ html, body {
             self.ithome_rss.get_it_news_async(max_count=max_news_count),
             return_exceptions=True,
         )
+
+        source_definitions = (
+            ("anime", "今日新番", False),
+            ("hotwords", "B站热搜", False),
+            ("hitokoto", "今日一言", True),
+            ("holidays", "摸鱼日历", False),
+            ("world_news", "世界热点", False),
+            ("technology_news", "IT 科技", False),
+        )
+        missing_sources = []
+        sources = []
+        for index, (key, label, result_is_hitokoto) in enumerate(source_definitions):
+            result = results[index]
+            status = "ok"
+            reason = None
+            count = 0
+            if isinstance(result, Exception):
+                status = "failed"
+                reason = f"请求失败（{type(result).__name__}）"
+                logger.warning(
+                    "获取日报数据时出错 (%s): %s",
+                    key,
+                    type(result).__name__,
+                )
+            elif result_is_hitokoto:
+                count = 1 if isinstance(result, dict) and result.get("hitokoto") else 0
+                if not count:
+                    status = "missing"
+                    reason = "没有返回可用内容"
+            else:
+                count = len(result) if isinstance(result, (list, tuple)) else 0
+                if not count:
+                    status = "missing"
+                    reason = "没有返回可用条目"
+            source = {
+                "key": key,
+                "label": label,
+                "status": status,
+                "count": count,
+                "reason": reason,
+            }
+            sources.append(source)
+            if status != "ok":
+                missing_sources.append(source)
 
         anime_list = results[0] if not isinstance(results[0], Exception) else []
         bili_hotwords = results[1] if not isinstance(results[1], Exception) else []
@@ -444,11 +840,36 @@ html, body {
             else:
                 hitokoto_data["from"] = from_value.strip()
 
-        for i, result in enumerate(results):
-            if isinstance(result, Exception):
-                logger.warning(f"获取数据时出错 (索引 {i}): {result}")
+        data = (
+            anime_list,
+            bili_hotwords,
+            hitokoto_data,
+            moyu_list,
+            world_news,
+            it_news,
+        )
+        return {
+            "batch_id": uuid.uuid4().hex,
+            "fetched_at": self._local_now().isoformat(timespec="seconds"),
+            "data": data,
+            "sources": sources,
+            "missing_sources": missing_sources,
+        }
 
-        return anime_list, bili_hotwords, hitokoto_data, moyu_list, world_news, it_news
+    async def _fetch_all_data(
+        self,
+        max_anime_count: int,
+        max_news_count: int,
+        max_hotword_count: int,
+        max_holiday_count: int,
+    ):
+        batch = await self._fetch_daily_batch(
+            max_anime_count=max_anime_count,
+            max_news_count=max_news_count,
+            max_hotword_count=max_hotword_count,
+            max_holiday_count=max_holiday_count,
+        )
+        return batch["data"]
 
     def _file_to_base64(self, file_path: str) -> str | None:
         try:
@@ -519,9 +940,10 @@ html, body {
         context = None
         try:
             temp_dir = tempfile.gettempdir()
+            operation_id = uuid.uuid4().hex
             temp_html_path = os.path.join(
                 temp_dir,
-                f"ripan_daily_{os.getpid()}_{hash(html_content) % 100000}.html",
+                f"ripan_daily_{os.getpid()}_{operation_id}.html",
             )
             with open(temp_html_path, "w", encoding="utf-8") as f:
                 f.write(html_content)
@@ -529,8 +951,7 @@ html, body {
             if output_path is None:
                 output_path = temp_html_path.replace(".html", ".png")
 
-            dpr = int(self.config.get("render_dpr", 4))
-            dpr = max(1, min(dpr, 6))
+            dpr = self._normalize_dpr(self.config.get("render_dpr", 4))
 
             async with async_playwright() as p:
                 logger.info("启动Playwright浏览器...")
@@ -607,113 +1028,282 @@ html, body {
                 push_time_str = self.config.get("scheduled_push_time", "08:00")
                 push_groups = self.config.get("scheduled_push_groups", [])
                 if not push_groups:
+                    self._next_push_at = None
+                    self._scheduler_active_time = push_time_str
+                    self._scheduler_active_targets = []
                     logger.warning("定时推送已启用，但未配置目标群组，跳过本次推送")
                     await asyncio.sleep(3600)
                     continue
-                try:
-                    hour, minute = map(int, push_time_str.split(":"))
-                    push_time = time(hour, minute)
-                except (ValueError, AttributeError):
+                now = self._local_now()
+                next_push, valid_time = self._calculate_next_push_at(
+                    now,
+                    push_time_str,
+                )
+                if not valid_time:
                     logger.error(f"定时推送时间格式错误: {push_time_str}，使用默认时间08:00")
-                    push_time = time(8, 0)
-                now = datetime.now()
-                next_push = datetime.combine(now.date(), push_time)
-                if next_push <= now:
-                    next_push += timedelta(days=1)
-                wait_seconds = (next_push - now).total_seconds()
-                logger.info(f"定时推送任务已启动，下次推送时间: {next_push.strftime('%Y-%m-%d %H:%M:%S')}")
+                wait_seconds = max(0.0, (next_push - now).total_seconds())
+                self._scheduler_active_time = push_time_str
+                self._scheduler_active_targets = [str(target) for target in push_groups]
+                self._scheduler_timezone = self._local_timezone_key(now)
+                self._next_push_at = next_push
+                logger.info(
+                    "定时推送任务已启动，下次推送时间: %s (%s)",
+                    next_push.isoformat(timespec="seconds"),
+                    self._scheduler_timezone,
+                )
                 await asyncio.sleep(wait_seconds)
-                push_date = datetime.now().date()
+                self._next_push_at = None
+                push_date = self._local_now().date()
+                timezone_key = self._local_timezone_key()
                 if not self._begin_daily_push(push_date):
                     logger.warning('检测到当天定时推送已执行或正在执行，跳过重复任务')
                     continue
                 logger.info("开始执行定时推送")
                 push_success = False
                 try:
-                    push_success = await self._push_daily_to_groups(push_groups)
+                    push_success = await self._push_daily_to_groups(
+                        push_groups,
+                        plan_date=push_date.isoformat(),
+                        timezone_key=timezone_key,
+                        scheduled_for=next_push.isoformat(timespec="seconds"),
+                    )
                 finally:
                     self._finish_daily_push(push_date, push_success)
             except asyncio.CancelledError:
+                self._next_push_at = None
                 logger.info("定时推送任务已取消")
                 break
             except Exception as e:
                 logger.error(f"定时推送任务出错: {e}", exc_info=True)
+                self._next_push_at = None
                 await asyncio.sleep(3600)
 
-    async def _push_daily_to_groups(self, group_list: list):
-        image_path = None
-        success_count = 0
-        qq_targets = []
-        telegram_chain = None
-        for target in group_list:
-            platform = (
-                self.context.get_platform_inst(str(target).split(":", 1)[0])
-                if ":" in str(target) else None
+    async def _push_daily_to_groups(
+        self,
+        group_list: list,
+        *,
+        plan_date: str | None = None,
+        timezone_key: str | None = None,
+        scheduled_for: str | None = None,
+    ):
+        now = self._local_now()
+        plan_date = plan_date or now.date().isoformat()
+        timezone_key = timezone_key or self._local_timezone_key(now)
+        store = getattr(self, "delivery_store", None)
+        run_id = None
+        if store is not None:
+            run_id = store.begin_run(
+                plan_date=plan_date,
+                timezone=timezone_key,
+                scheduled_for=scheduled_for,
+                trigger="scheduled",
             )
-            if platform and platform.meta().name == "telegram":
-                try:
-                    if telegram_chain is None:
-                        telegram_chain = await self._generate_daily_chain()
-                    await self.context.send_message(str(target), telegram_chain)
-                    success_count += 1
-                except Exception as error:
-                    logger.error("Telegram daily push failed: %s", type(error).__name__)
-            else:
-                qq_targets.append(target)
-        if not qq_targets:
-            return success_count > 0
-        try:
-            logger.info(f"开始生成日报图片，目标群组数量: {len(group_list)}")
-            image_path = await self._generate_daily_image()
-            if not image_path or not os.path.exists(image_path):
-                logger.error(f'日报图片生成失败或文件不存在: {image_path}')
-                return False
-            logger.info(f"日报图片生成成功: {image_path}")
-            with open(image_path, 'rb') as f:
-                image_data = f.read()
-            image_b64 = base64.b64encode(image_data).decode()
 
-            for group_id in qq_targets:
-                try:
+        candidates = []
+        counts = {"submitted": 0, "failed": 0, "unknown": 0, "skipped": 0}
+        confirmed_skips = 0
+        seen_target_keys = set()
+        for target in group_list:
+            target_text = str(target)
+            platform = self._target_platform(target_text)
+            label = self._masked_target_label(target_text, platform)
+            dedupe_key = (
+                store.target_key(target_text)
+                if store is not None
+                else f"{platform}:{target_text}"
+            )
+            if dedupe_key in seen_target_keys:
+                counts["skipped"] += 1
+                continue
+            seen_target_keys.add(dedupe_key)
+            reservation = None
+            if store is not None:
+                reservation = store.reserve_delivery(
+                    run_id=run_id,
+                    plan_date=plan_date,
+                    timezone=timezone_key,
+                    target=target_text,
+                    target_label=label,
+                    platform=platform,
+                )
+                if reservation["action"] == "skip":
+                    counts["skipped"] += 1
+                    if reservation.get("previous_status") == "submitted":
+                        confirmed_skips += 1
+                    logger.info(
+                        "跳过同日已处理目标: %s (%s)",
+                        label,
+                        reservation["reason"],
+                    )
+                    continue
+            candidates.append(
+                {
+                    "target": target_text,
+                    "platform": platform,
+                    "label": label,
+                    "delivery_id": reservation["delivery_id"] if reservation else None,
+                }
+            )
+
+        def record(candidate: dict, status: str, reason: str | None = None) -> None:
+            counts[status] += 1
+            if store is not None and candidate["delivery_id"] is not None:
+                store.set_delivery(candidate["delivery_id"], status, reason)
+
+        def finish_run() -> None:
+            if store is None or run_id is None:
+                return
+            if counts["submitted"] and (counts["failed"] or counts["unknown"]):
+                status = "partial"
+            elif counts["submitted"]:
+                status = "succeeded"
+            elif counts["unknown"]:
+                status = "unknown"
+            elif counts["failed"]:
+                status = "failed"
+            else:
+                status = "skipped"
+            store.finish_run(
+                run_id,
+                status,
+                ",".join(f"{key}={value}" for key, value in counts.items()),
+            )
+            store.cleanup()
+
+        image_path = None
+        telegram_targets = [
+            candidate for candidate in candidates if candidate["platform"] == "telegram"
+        ]
+        qq_targets = [
+            candidate for candidate in candidates if candidate["platform"] == "qq"
+        ]
+        telegram_chain = None
+        if telegram_targets:
+            try:
+                telegram_chain = await self._generate_daily_chain()
+            except Exception as error:
+                logger.error(
+                    "Telegram daily push preparation failed: %s",
+                    type(error).__name__,
+                )
+                for candidate in telegram_targets:
+                    record(candidate, "failed", f"成品生成失败（{type(error).__name__}）")
+                telegram_targets = []
+
+        for candidate in telegram_targets:
+            try:
+                result = await self.context.send_message(
+                    candidate["target"],
+                    telegram_chain,
+                )
+            except Exception as error:
+                logger.error(
+                    "Telegram daily push result unknown: %s",
+                    type(error).__name__,
+                )
+                record(candidate, "unknown", f"发送结果未知（{type(error).__name__}）")
+            else:
+                if result is False:
+                    record(candidate, "failed", "适配器明确返回失败")
+                else:
+                    record(candidate, "submitted", "AstrBot 已接受发送")
+
+        if qq_targets:
+            try:
+                logger.info(
+                    "开始生成日报图片，QQ目标数量: %s",
+                    len(qq_targets),
+                )
+                image_path = await self._generate_daily_image()
+                if not image_path or not os.path.exists(image_path):
+                    raise FileNotFoundError("日报图片未生成")
+                with open(image_path, "rb") as image_file:
+                    image_b64 = base64.b64encode(image_file.read()).decode()
+            except Exception as error:
+                logger.error(
+                    "定时推送日报图片生成失败: %s",
+                    type(error).__name__,
+                )
+                for candidate in qq_targets:
+                    record(candidate, "failed", f"成品生成失败（{type(error).__name__}）")
+                qq_targets = []
+            else:
+                for candidate in qq_targets:
+                    group_id = candidate["target"]
                     clean_group_id = self._extract_group_id(group_id)
                     umo = (
-                        str(group_id) if ":" in str(group_id)
+                        str(group_id)
+                        if ":" in str(group_id)
                         else self.group_umo_mapping.get(clean_group_id)
                     )
-                    logger.debug(f"正在向群组 {clean_group_id} 发送日报...")
-                    result = await self._send_group_msg_via_api(
-                        clean_group_id, image_b64, umo=umo
-                    )
-                    if result:
-                        logger.info(f"成功推送日报到群组: {clean_group_id}")
-                        success_count += 1
+                    try:
+                        self._last_send_outcome = None
+                        sent = await self._send_group_msg_via_api(
+                            clean_group_id,
+                            image_b64,
+                            umo=umo,
+                        )
+                    except Exception as error:
+                        record(
+                            candidate,
+                            "unknown",
+                            f"发送结果未知（{type(error).__name__}）",
+                        )
+                        continue
+                    if sent:
+                        record(candidate, "submitted", "OneBot API 已接受发送")
+                        continue
+                    outcome = getattr(self, "_last_send_outcome", None) or {}
+                    if outcome.get("status") == "unknown":
+                        record(
+                            candidate,
+                            "unknown",
+                            str(outcome.get("reason") or "OneBot API 结果未知"),
+                        )
+                        continue
+                    if not umo:
+                        record(
+                            candidate,
+                            "failed",
+                            str(outcome.get("reason") or "OneBot API 明确返回失败"),
+                        )
+                        continue
+                    try:
+                        message_chain = MessageChain().file_image(image_path)
+                        fallback_result = await self.context.send_message(
+                            umo,
+                            message_chain,
+                        )
+                    except Exception as error:
+                        record(
+                            candidate,
+                            "unknown",
+                            f"映射发送结果未知（{type(error).__name__}）",
+                        )
                     else:
-                        if umo:
-                            logger.debug(f"尝试使用映射发送: {umo}")
-                            message_chain = MessageChain().file_image(image_path)
-                            fallback_result = await self.context.send_message(umo, message_chain)
-                            if fallback_result:
-                                logger.info(f"成功推送日报到群组(映射方式): {clean_group_id}")
-                                success_count += 1
-                            else:
-                                logger.warning(f"推送失败，群组: {clean_group_id}")
+                        if fallback_result is False:
+                            record(candidate, "failed", "映射发送明确返回失败")
                         else:
-                            logger.warning(f"推送失败，群组: {clean_group_id}")
-                except Exception as e:
-                    logger.error(f"推送到群组 {group_id} 时出错: {e}", exc_info=True)
-            logger.info(f'定时推送完成，成功: {success_count}/{len(group_list)}')
-            return success_count > 0
-        except Exception as e:
-            logger.error(f'定时推送日报失败: {e}', exc_info=True)
-            return False
-        finally:
-            # 确保无论成功与否均清理临时图片文件
-            if image_path and os.path.exists(image_path):
-                try:
-                    os.remove(image_path)
-                    logger.debug(f"已清理定时推送生成的临时图片: {image_path}")
-                except Exception as e:
-                    logger.warning(f"清理临时图片失败: {e}")
+                            record(candidate, "submitted", "AstrBot 映射发送已接受")
+
+        finish_run()
+        logger.info(
+            "定时推送完成: submitted=%s, failed=%s, unknown=%s, skipped=%s",
+            counts["submitted"],
+            counts["failed"],
+            counts["unknown"],
+            counts["skipped"],
+        )
+        if image_path and os.path.exists(image_path):
+            try:
+                os.remove(image_path)
+                logger.debug("已清理定时推送生成的临时图片")
+            except OSError as error:
+                logger.warning(
+                    "清理定时推送临时图片失败: %s",
+                    type(error).__name__,
+                )
+        return bool(counts["submitted"] or confirmed_skips)
 
     def _load_group_mapping(self):
         try:
@@ -763,7 +1353,7 @@ html, body {
                 holiday_data = await self.holiday_api.get_moyu_list_async(max_count=1)
                 if holiday_data and len(holiday_data) > 0:
                     moyu_list = holiday_data
-            except:
+            except Exception:
                 pass
             if not self.config.get("enable_ai_greeting", False):
                 return self._get_default_greeting(hour, moyu_list)
@@ -833,16 +1423,32 @@ html, body {
     async def _send_group_msg_via_api(
         self, group_id: str, image_b64: str, umo: str | None = None
     ) -> bool:
+        status, reason = await self._send_group_msg_via_api_outcome(
+            group_id,
+            image_b64,
+            umo=umo,
+        )
+        self._last_send_outcome = {"status": status, "reason": reason}
+        return status == "submitted"
+
+    async def _send_group_msg_via_api_outcome(
+        self,
+        group_id: str,
+        image_b64: str,
+        umo: str | None = None,
+    ) -> tuple[str, str]:
+        attempted_any = False
         try:
             if not hasattr(self.context, 'platform_manager'):
                 logger.warning("context 没有 platform_manager 属性")
-                return False
+                return "failed", "未找到 OneBot 平台管理器"
             platforms = self.context.platform_manager.get_insts()
             if not platforms:
                 logger.warning("没有可用的平台实例")
-                return False
+                return "failed", "没有可用的 OneBot 平台实例"
             logger.debug(f"发现 {len(platforms)} 个平台实例")
             for platform in platforms:
+                attempted_platform = False
                 try:
                     if umo and platform.meta().id != umo.split(":", 1)[0]:
                         continue
@@ -864,6 +1470,8 @@ html, body {
                         continue
                     target_umo = umo or f"{platform.meta().id}:GroupMessage:{group_id}"
                     greeting_text = await self._generate_greeting_text(umo=target_umo)
+                    attempted_platform = True
+                    attempted_any = True
                     await call_action(
                         "send_group_msg",
                         group_id=int(group_id),
@@ -873,19 +1481,25 @@ html, body {
                         ]
                     )
                     logger.info(f"通过 OneBot API 成功发送到群 {group_id}")
-                    return True
+                    return "submitted", "OneBot API 已接受发送"
                 except Exception as e:
                     error_msg = str(e)
                     if "retcode=1200" in error_msg:
                         logger.debug(f"平台不在群 {group_id} 中，继续尝试其他平台")
                     else:
                         logger.debug(f"平台发送失败: {e}")
-                    continue
+                        if attempted_platform:
+                            return (
+                                "unknown",
+                                f"OneBot API 结果未知（{type(e).__name__}）",
+                            )
             logger.warning(f"所有平台都无法发送到群 {group_id}")
-            return False
+            return "failed", "所有 OneBot 平台均明确无法发送"
         except Exception as e:
             logger.error(f"发送群消息失败: {e}")
-            return False
+            if attempted_any:
+                return "unknown", f"OneBot API 结果未知（{type(e).__name__}）"
+            return "failed", f"发送前准备失败（{type(e).__name__}）"
 
     async def terminate(self):
         logger.info("真寻日报插件正在卸载...")
@@ -900,6 +1514,7 @@ html, body {
                 logger.info("定时推送任务已取消")
         self._scheduler_init_task = None
         self.push_task = None
+        self._next_push_at = None
         self._release_scheduler()
         if self.http_session and not self.http_session.closed:
             await self.http_session.close()
