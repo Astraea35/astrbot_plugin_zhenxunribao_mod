@@ -59,7 +59,7 @@ async def test_telegram_report_attaches_new_anime_covers_in_order():
 @pytest.mark.asyncio
 async def test_cover_download_uses_explicit_nas_proxy():
     plugin = module.ZhenxunReportPlugin.__new__(module.ZhenxunReportPlugin)
-    plugin.config = {"tg_cover_proxy": "http://192.168.1.34:7890"}
+    plugin.config = {"tg_cover_proxy": "http://proxy.invalid:7890"}
     async def chunks():
         yield b"im"
         yield b"age"
@@ -71,4 +71,4 @@ async def test_cover_download_uses_explicit_nas_proxy():
     manager.__aenter__.return_value = response
     session = SimpleNamespace(get=Mock(return_value=manager))
     assert await plugin._fetch_anime_cover(session, "https://image.test/a.jpg") == b"image"
-    session.get.assert_called_once_with("https://image.test/a.jpg", proxy="http://192.168.1.34:7890")
+    session.get.assert_called_once_with("https://image.test/a.jpg", proxy="http://proxy.invalid:7890")
