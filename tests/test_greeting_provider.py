@@ -117,6 +117,25 @@ async def test_explicit_session_sends_with_its_own_platform_and_model(plugin):
 
 
 @pytest.mark.asyncio
+async def test_friend_session_uses_private_message_api(plugin):
+    target = platform("target_bot")
+    plugin.context.platform_manager = SimpleNamespace(get_insts=lambda: [target])
+    plugin._generate_greeting_text = AsyncMock(return_value="目标私聊问候语")
+    umo = "target_bot:FriendMessage:123"
+
+    assert await plugin._send_group_msg_via_api("123", "image", umo=umo)
+
+    plugin._generate_greeting_text.assert_awaited_once_with(umo=umo)
+    target.get_client().call_action.assert_awaited_once_with(
+        "send_private_msg", user_id=123,
+        message=[
+            {"type": "text", "data": {"text": "目标私聊问候语"}},
+            {"type": "image", "data": {"file": "base64://image"}},
+        ],
+    )
+
+
+@pytest.mark.asyncio
 async def test_bare_group_id_derives_session_from_each_candidate_platform(plugin):
     first = platform("qq_a", RuntimeError("retcode=1200"))
     second = platform("qq_b")
@@ -137,6 +156,7 @@ async def test_bare_group_id_derives_session_from_each_candidate_platform(plugin
     [
         ("qq_b:GroupMessage:123", {}, "qq_b:GroupMessage:123"),
         ("123", {"123": "qq_b:GroupMessage:123"}, "qq_b:GroupMessage:123"),
+        ("123", {"123": "qq_b:FriendMessage:123"}, "qq_b:FriendMessage:123"),
         ("123", {}, None),
     ],
 )

@@ -159,6 +159,15 @@ class ZhenxunReportPlugin(Star):
         return "qq"
 
     @staticmethod
+    def _target_message_type(umo: str | None) -> str | None:
+        if not umo:
+            return None
+        parts = str(umo).split(":")
+        if len(parts) >= 3:
+            return parts[1]
+        return None
+
+    @staticmethod
     def _normalize_dpr(value) -> int:
         try:
             dpr = int(value)
@@ -497,7 +506,7 @@ class ZhenxunReportPlugin(Star):
         yield event.plain_result(
             f"📋 当前会话信息：\n"
             f"unified_msg_origin: {umo}\n\n"
-            f"💡 请将此值添加到插件配置的「定时推送目标群组列表」中"
+            f"💡 请将此值添加到插件配置的「定时推送目标会话列表」中"
         )
 
     def _preview_cache_fingerprint(self) -> tuple:
@@ -1447,6 +1456,8 @@ html, body {
                 logger.warning("没有可用的平台实例")
                 return "failed", "没有可用的 OneBot 平台实例"
             logger.debug(f"发现 {len(platforms)} 个平台实例")
+            message_type = self._target_message_type(umo)
+            is_private = message_type in {"FriendMessage", "PrivateMessage"}
             for platform in platforms:
                 attempted_platform = False
                 try:
@@ -1472,15 +1483,24 @@ html, body {
                     greeting_text = await self._generate_greeting_text(umo=target_umo)
                     attempted_platform = True
                     attempted_any = True
-                    await call_action(
-                        "send_group_msg",
-                        group_id=int(group_id),
-                        message=[
-                            {"type": "text", "data": {"text": greeting_text}},
-                            {"type": "image", "data": {"file": f"base64://{image_b64}"}}
-                        ]
-                    )
-                    logger.info(f"通过 OneBot API 成功发送到群 {group_id}")
+                    message = [
+                        {"type": "text", "data": {"text": greeting_text}},
+                        {"type": "image", "data": {"file": f"base64://{image_b64}"}},
+                    ]
+                    if is_private:
+                        await call_action(
+                            "send_private_msg",
+                            user_id=int(group_id),
+                            message=message,
+                        )
+                        logger.info(f"通过 OneBot API 成功发送到私聊 {group_id}")
+                    else:
+                        await call_action(
+                            "send_group_msg",
+                            group_id=int(group_id),
+                            message=message,
+                        )
+                        logger.info(f"通过 OneBot API 成功发送到群 {group_id}")
                     return "submitted", "OneBot API 已接受发送"
                 except Exception as e:
                     error_msg = str(e)

@@ -44,7 +44,7 @@
   "enable_scheduled_push": {
     "description": "是否启用定时推送",
     "type": "bool",
-    "hint": "启用后会在指定时间自动推送日报到配置的群组",
+    "hint": "启用后会在指定时间自动推送日报到配置的群聊或私聊",
     "default": false
   },
   "scheduled_push_time": {
@@ -54,9 +54,9 @@
     "default": "08:00"
   },
   "scheduled_push_groups": {
-    "description": "定时推送目标群组列表",
+    "description": "定时推送目标会话列表",
     "type": "list",
-    "hint": "直接填写群号即可，如：[\"957880653\", \"123456789\"]。也支持 unified_msg_origin 格式",
+    "hint": "支持群号或完整会话标识。群聊可填群号或 <平台>:GroupMessage:<群号>；私聊请填 <平台>:FriendMessage:<QQ号>，例如 [\"123456789\", \"qq_bot:FriendMessage:987654321\"]",
     "default": []
   },
   "enable_ai_greeting": {

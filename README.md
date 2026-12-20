@@ -6,8 +6,9 @@ Telegram 的 `/日报` 使用与 QQ 日报相同的数据源，默认发送文�
 文字按栏目分组，栏目标题和各条内容之间保留空行，便于手机阅读。
 “今日新番”附带封面图片，NAS 网关将多张图片作为相册发送。封面下载使用
 `tg_cover_proxy` 配置的 NAS 代理；失败的封面跳过，文字日报保留。
-定时推送目标支持完整 TG 会话标识，例如 `<平台实例>:FriendMessage:<会话号>`；这些目标
-通过 AstrBot 平台发送文字，QQ 继续发送原有日报图片。
+定时推送目标支持群聊和私聊的完整会话标识，例如
+`<平台实例>:GroupMessage:<会话号>` 或 `<平台实例>:FriendMessage:<会话号>`。
+Telegram 目标通过 AstrBot 平台发送文字，QQ 群聊和私聊都发送日报图片。
 
 ✨ 基于 AstrBot 的一个插件 ✨
 
@@ -50,9 +51,9 @@ playwright install chromium
 | `max_hotword_count` | int | `4` | B站热点最大显示数量，建议设置为4-8之间 |
 | `max_holiday_count` | int | `5` | 摸鱼日历最大显示数量，建议设置为3-5之间 |
 | `render_dpr` | int | `5` | 渲染清晰度（DPR），越大越清晰但图片更大更慢，建议 3-6 |
-| `enable_scheduled_push` | bool | `false` | 是否启用定时推送，启用后会在指定时间自动推送日报到配置的群组 |
+| `enable_scheduled_push` | bool | `false` | 是否启用定时推送，启用后会在指定时间自动推送日报到配置的群聊或私聊 |
 | `scheduled_push_time` | str | `"08:00"` | 定时推送时间，HH:MM格式（24小时制），例如：`08:00` 表示每天早上8点 |
-| `scheduled_push_groups` | list | `[]` | 定时推送目标群组列表，直接填写群号或在聊天中查询完整会话标识；请勿把真实目标号提交到公开仓库 |
+| `scheduled_push_groups` | list | `[]` | 定时推送目标会话列表。群聊可填群号或 `<平台>:GroupMessage:<群号>`；私聊请填 `<平台>:FriendMessage:<QQ号>`；请勿把真实目标号提交到公开仓库 |
 | `enable_ai_greeting` | bool | `false` | 是否启用 AI 生成个性化问候语，启用后会调用 AstrBot 当前配置的大模型生成推送问候语 |
 
 ## 🔎 日报预览与推送
@@ -88,14 +89,14 @@ playwright install chromium
 
 1. 在插件配置中启用 `enable_scheduled_push`
 2. 设置 `scheduled_push_time`（推送时间，默认 08:00）
-3. 在 `scheduled_push_groups` 中填写目标群号，如：`["957880653"]`
+3. 在 `scheduled_push_groups` 中填写目标会话。群聊可写 `["123456789"]`，私聊建议写完整会话标识，例如 `["qq_bot:FriendMessage:987654321"]`
 4. 保存配置并重载插件，定时任务将自动启动
 
 ## 📋 依赖
 
 AstrBot 4.30.x 本体要求 Python 3.12 或更高版本。
 AI 问候语通过 AstrBot 的公开异步接口读取推送目标当前使用的模型，支持按会话配置不同模型。
-只填写群号时，插件根据实际发送平台补全会话标识；未配置模型或生成失败时使用预设问候语。
+只填写数字时，插件默认按群聊处理；私聊请填写完整 `FriendMessage` 会话标识，或先在私聊中发送 `/日报` 让插件学习该会话映射。未配置模型或生成失败时使用预设问候语。
 
 - `aiohttp>=3.8.0` - 异步HTTP请求库
 - `jinja2>=3.0.0` - HTML模板渲染引擎
@@ -117,7 +118,7 @@ playwright install chromium
 1. **API Token 配置**：部分功能（节假日、今日一言、早报）需要配置 ALAPI Token，否则相关数据可能无法获取
 2. **Playwright 安装**：首次使用需要安装 Playwright 的 Chromium 浏览器，执行 `playwright install chromium`
 3. **网络环境**：插件需要访问多个外部API，请确保网络连接正常
-4. **群组ID获取**：配置定时推送时，可以通过在目标群内发送 `/日报` 后查看日志获取正确的群组ID格式
+4. **会话ID获取**：配置定时推送时，可以在目标群聊或私聊中发送 `/日报群组ID`，将返回的 `unified_msg_origin` 添加到目标会话列表
 
 ## 🛠️ 技术实现
 
